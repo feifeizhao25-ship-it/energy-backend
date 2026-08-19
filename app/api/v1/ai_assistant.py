@@ -1,12 +1,17 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.dependencies import get_current_user_id
 from app.core.database import get_db
+from app.core.subscription import assert_ai_quota, consume_ai_quota
 from app.services.ai_service import ai_assistant
+from app.services.rag_service import RAGService
 import json
 
 router = APIRouter(prefix="/ai")
@@ -18,7 +23,7 @@ Respond in the user's language. Always cite data sources and provide confidence 
 
 
 @router.post("/chat")
-async def chat(message: str, project_id: str | None = None, user_id: str = Depends(get_current_user_id)):
+async def chat(message: str, project_id: Optional[str] = None, user_id: str = Depends(get_current_user_id)):
     """Chat with AI assistant (streaming)."""
     async def stream():
         async for chunk in ai_assistant.stream_openai(message, SYSTEM_PROMPT):
@@ -180,4 +185,100 @@ async def get_suggestions(
         "project_name": project.name,
         "technology": tech,
         "suggestions": suggestions,
+    }
+
+
+# ── RAG 问答（/ai/ask）────────────────────────────────────────────────────────
+
+_LLM_KEYS = (
+    "DASHSCOPE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GLM_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+)
+
+NO_LLM_NOTICE = "未接入生成模型，以下为检索原文"
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=1)
+    top_k: int = Field(5, ge=1, le=10)
+
+
+def _llm_configured() -> bool:
+    return any(getattr(settings, key, None) for key in _LLM_KEYS)
+
+
+@router.post("/ask")
+async def ask(
+    req: AskRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """RAG 问答：检索注册表语料 + 带来源引用的回答骨架。
+
+    未配置 LLM 时不编造段落：返回检索原文摘录与来源引用，并明确标注
+    「未接入生成模型，以下为检索原文」。每次问答扣减 AI 日配额
+    （free 20 次/日，超限 429）。
+    """
+    user = await assert_ai_quota(user_id, db)
+    market = user.market or "cn"
+
+    service = RAGService()
+    result = service.search(req.question, top_k=req.top_k, market=market)
+    hits = [hit for hit in result.hits if hit.score > 0]
+
+    sources = [
+        {
+            "source_id": hit.source_id,
+            "title": hit.title,
+            "score": round(hit.score, 4),
+            "last_verified_at": hit.metadata.get("last_verified_at"),
+            "freshness_status": hit.metadata.get("freshness_status"),
+            "verification": hit.metadata.get("verification"),
+        }
+        for hit in hits
+    ]
+    passages = [
+        {
+            "source_id": hit.source_id,
+            "title": hit.title,
+            "excerpt": hit.content[:500],
+        }
+        for hit in hits
+    ]
+
+    answer = None
+    notice = NO_LLM_NOTICE
+    generated = False
+    if _llm_configured():
+        context = "\n\n".join(
+            f"[{hit.source_id}] {hit.title}: {hit.content}" for hit in hits
+        )
+        prompt = (
+            "基于以下检索资料回答问题，逐条标注来源 [source_id]；"
+            "资料不足时如实说明，禁止编造。\n\n"
+            f"资料：\n{context or '（无检索命中）'}\n\n问题：{req.question}"
+        )
+        try:
+            answer = await ai_assistant.chat_openai(prompt, SYSTEM_PROMPT)
+            generated = True
+            notice = "回答由生成模型基于检索资料生成，来源见 sources"
+        except Exception:
+            # LLM 调用失败同样 fail-closed：退回检索原文，不编造
+            answer = None
+            notice = NO_LLM_NOTICE
+
+    await consume_ai_quota(user, db)
+
+    return {
+        "data": {
+            "question": req.question,
+            "answer": answer,
+            "generated": generated,
+            "notice": notice,
+            "sources": sources,
+            "passages": passages,
+        }
     }

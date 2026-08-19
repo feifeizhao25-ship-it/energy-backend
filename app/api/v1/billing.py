@@ -1,42 +1,86 @@
-import stripe
+"""Stripe 账单路由。
+
+stripe 为可选依赖（见 app.services.stripe_service）：库未安装或
+STRIPE_SECRET_KEY 未配置时，checkout/portal/subscription/invoices 返回 503
+而非 import 崩溃；webhook 验签失败返回 400。
+"""
+
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
-from app.core.dependencies import get_current_user_id
 from app.core.database import get_db
+from app.core.dependencies import get_current_user_id
 from app.models.database import User
-from app.services.stripe_service import stripe_service
+from app.services.stripe_service import (
+    StripeNotConfigured,
+    _import_stripe,
+    stripe_configured,
+    stripe_service,
+)
 
-stripe.api_key = settings.STRIPE_SECRET_KEY
 router = APIRouter(prefix="/billing")
 
 
-@router.post("/create-checkout")
+class CheckoutRequest(BaseModel):
+    plan: str = "pro"
+
+
+def _require_billing_ready() -> None:
+    if not stripe_configured():
+        raise HTTPException(status_code=503, detail="Billing service is not configured")
+
+
+async def _get_user_or_404(user_id: str, db: AsyncSession) -> User:
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+@router.post("/checkout")
 async def create_checkout(
-    plan: str,
+    req: CheckoutRequest,
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):
     """Create Stripe checkout session for subscription."""
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    customer_id = user.stripe_customer_id if user else None
+    _require_billing_ready()
+    user = await _get_user_or_404(user_id, db)
     try:
-        url = stripe_service.create_checkout_session(user_id, plan, customer_id)
+        url = stripe_service.create_checkout_session(
+            user_id, req.plan, user.stripe_customer_id
+        )
         return {"url": url}
+    except StripeNotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/create-checkout")
+async def create_checkout_compat(
+    req: CheckoutRequest,
+    user_id: str = Depends(get_current_user_id),
+    db: AsyncSession = Depends(get_db),
+):
+    """兼容旧路径，等价于 POST /billing/checkout。"""
+    return await create_checkout(req, user_id, db)
 
 
 @router.post("/webhook")
 async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     """Handle Stripe webhook events and update user plan in DB."""
+    if not stripe_configured():
+        raise HTTPException(status_code=503, detail="Billing service is not configured")
     payload = await request.body()
     sig = request.headers.get("stripe-signature", "")
     try:
         event = stripe_service.verify_webhook(payload, sig)
+    except StripeNotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -54,9 +98,6 @@ async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
 
     if event["type"] == "customer.subscription.created":
         new_plan = event["data"]["object"].get("metadata", {}).get("plan", "pro")
-        await db.execute(
-            select(User).where(User.id == user.id)
-        )
         user.plan = new_plan
         await db.flush()
     elif event["type"] == "customer.subscription.deleted":
@@ -65,7 +106,6 @@ async def stripe_webhook(request: Request, db: AsyncSession = Depends(get_db)):
     elif event["type"] == "checkout.session.completed":
         # Link stripe_customer_id to user after successful checkout
         customer_id = event["data"]["object"].get("customer")
-        user_id_meta = event["data"]["object"].get("metadata", {}).get("user_id")
         if customer_id and user:
             user.stripe_customer_id = customer_id
             await db.flush()
@@ -82,15 +122,15 @@ async def customer_portal(
     db: AsyncSession = Depends(get_db),
 ):
     """Create Stripe billing portal session."""
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    _require_billing_ready()
+    user = await _get_user_or_404(user_id, db)
 
     customer_id = user.stripe_customer_id or "cus_demo"
     try:
         url = stripe_service.create_billing_portal_session(customer_id)
         return {"url": url}
+    except StripeNotConfigured as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -101,13 +141,14 @@ async def get_subscription(
     db: AsyncSession = Depends(get_db),
 ):
     """Get current subscription details from database."""
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    user = await _get_user_or_404(user_id, db)
 
-    if user.stripe_customer_id:
+    stripe = _import_stripe()
+    if stripe is not None and stripe_configured() and user.stripe_customer_id:
         try:
+            from app.services.stripe_service import _require_stripe
+
+            stripe = _require_stripe()
             subs = stripe.Subscription.list(customer=user.stripe_customer_id, limit=1)
             if subs.data:
                 sub = subs.data[0]
@@ -134,12 +175,15 @@ async def list_invoices(
     db: AsyncSession = Depends(get_db),
 ):
     """Get billing invoices from Stripe."""
-    result = await db.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if not user or not user.stripe_customer_id:
+    user = await _get_user_or_404(user_id, db)
+    stripe = _import_stripe()
+    if not user.stripe_customer_id or stripe is None or not stripe_configured():
         return {"invoices": []}
 
     try:
+        from app.services.stripe_service import _require_stripe
+
+        stripe = _require_stripe()
         invoices = stripe.Invoice.list(customer=user.stripe_customer_id, limit=20)
         return {
             "invoices": [

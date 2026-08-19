@@ -1,13 +1,30 @@
 """Backend API integration tests — Energy Intelligence Platform
 Run with: pytest tests/test_api.py -v
-Requires backend running on http://localhost:4001
+Requires backend running on http://localhost:8000
 """
 import pytest
 import httpx
 import uuid
 
-BASE_URL = "http://localhost:4001"
+BASE_URL = "http://localhost:8000"
 TIMEOUT = 15.0
+
+def _live_server_reachable() -> bool:
+    """集成测试需要本地运行中的后端；未启动时整模块跳过。"""
+    import socket
+    from urllib.parse import urlparse
+    parsed = urlparse(BASE_URL)
+    try:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _live_server_reachable(),
+    reason=f"live backend not running at {BASE_URL}",
+)
 
 
 class TestHealth:

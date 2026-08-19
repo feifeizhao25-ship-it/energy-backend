@@ -7,6 +7,7 @@ from .database import (
     FinancialModel,
     ConsentRecord,
 )
+from .alert import AlertRule
 
 __all__ = [
     "Base",
@@ -15,4 +16,5 @@ __all__ = [
     "ResourceAssessment",
     "FinancialModel",
     "ConsentRecord",
+    "AlertRule",
 ]

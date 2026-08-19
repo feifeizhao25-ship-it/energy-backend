@@ -1,0 +1,38 @@
+# ── 虚拟环境 ──
+# 2026-08-19：此前整个 .venv/ 被提交进来（12,685 个文件），
+# 后果有三：仓库体积与 clone 时间被拖垮；`git status` 永远是一万多行，
+# 真实改动淹没在里面；父仓库看这个 submodule 永远是 dirty。
+# 已用 `git rm -r --cached` 停止跟踪（文件仍在磁盘上，不影响运行）。
+# 历史中那一份需要 git filter-repo 才能清掉，是另一次独立操作。
+.venv/
+venv/
+env/
+ENV/
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# ── 环境变量：只允许 example 入库 ──
+.env
+.env.*
+!.env.example
+!.env.production.example
+
+# ── 数据库文件 ──
+*.db
+*.sqlite
+*.sqlite3
+
+# ── 其他 ──
+.DS_Store
+*.log
+.fuse_hidden*

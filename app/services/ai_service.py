@@ -10,12 +10,26 @@ from app.config import settings
 
 class AIAssistant:
     def __init__(self):
-        self.openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-        self.anthropic_client = Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+        # 客户端惰性创建：未配置密钥时保持 None，调用方返回 503，
+        # 而不是在导入期直接崩溃（红线：无密钥环境也要能启动）。
+        self.openai_client = (
+            AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            if settings.OPENAI_API_KEY else None
+        )
+        self.anthropic_client = (
+            Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+            if settings.ANTHROPIC_API_KEY else None
+        )
+
+    def _require_openai(self) -> AsyncOpenAI:
+        if self.openai_client is None:
+            raise RuntimeError("OpenAI provider is not configured")
+        return self.openai_client
 
     async def chat_openai(self, message: str, system_prompt: str) -> str:
         """Chat using OpenAI GPT-4."""
-        response = await self.openai_client.chat.completions.create(
+        client = self._require_openai()
+        response = await client.chat.completions.create(
             model="gpt-4o",
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -28,7 +42,8 @@ class AIAssistant:
 
     async def stream_openai(self, message: str, system_prompt: str):
         """Stream chat response from OpenAI."""
-        stream = await self.openai_client.chat.completions.create(
+        client = self._require_openai()
+        stream = await client.chat.completions.create(
             model="gpt-4o",
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -45,6 +60,8 @@ class AIAssistant:
 
     def chat_anthropic(self, message: str, system_prompt: str) -> str:
         """Chat using Anthropic Claude."""
+        if self.anthropic_client is None:
+            raise RuntimeError("Anthropic provider is not configured")
         response = self.anthropic_client.messages.create(
             model="claude-3-5-sonnet-20241022",
             max_tokens=1500,

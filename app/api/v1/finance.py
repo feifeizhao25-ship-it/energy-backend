@@ -1,3 +1,5 @@
+from typing import Union
+
 from fastapi import APIRouter, Depends, HTTPException, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.schemas.finance import SolarFinanceRequest, WindFinanceRequest, FinancialModelResponse
@@ -193,7 +195,7 @@ async def get_financial_models(
 @router.post("/models/{project_id}")
 async def save_financial_model(
     project_id: str,
-    body: SolarFinanceRequest | WindFinanceRequest,
+    body: Union[SolarFinanceRequest, WindFinanceRequest],
     user_id: str = Depends(get_current_user_id),
     db: AsyncSession = Depends(get_db),
 ):

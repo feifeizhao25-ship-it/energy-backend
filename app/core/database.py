@@ -1,63 +1,14 @@
 """
-Async SQLAlchemy engine and session factory.
-Usage in routes: `async with get_db() as db: ...`
+兼容门面：历史代码从 app.core.database 导入 get_db/Base。
+
+权威实现已统一到 app.database（引擎、会话工厂、生命周期）。
 """
-from contextlib import asynccontextmanager
-from typing import AsyncGenerator
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import DeclarativeBase
-
-from app.config import settings
-
-
-class Base(DeclarativeBase):
-    pass
-
-
-# ── Engine ────────────────────────────────────────────────────────────────────
-engine = create_async_engine(
-    settings.DATABASE_URL,
-    echo=settings.DEBUG,
-    pool_size=10,
-    max_overflow=20,
-    pool_pre_ping=True,
-    pool_recycle=3600,
+from app.database import (  # noqa: F401
+    AsyncSessionLocal,
+    engine,
+    get_db,
 )
+from app.models.database import Base  # noqa: F401  # 统一使用 models 的 Base
 
-# ── Session factory ────────────────────────────────────────────────────────────
-AsyncSessionLocal = async_sessionmaker(
-    bind=engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-    autoflush=False,
-    autocommit=False,
-)
-
-
-# ── Dependency for FastAPI routes ──────────────────────────────────────────────
-async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """FastAPI dependency that yields an async DB session."""
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-
-@asynccontextmanager
-async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
-    """Context-manager version for use outside of FastAPI dependency injection."""
-    async with AsyncSessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
+__all__ = ["AsyncSessionLocal", "Base", "engine", "get_db"]

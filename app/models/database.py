@@ -10,24 +10,6 @@ from datetime import datetime, timezone
 Base = declarative_base()
 
 
-class User(Base):
-    __tablename__ = "users"
-
-    id = Column(String(36), primary_key=True)
-    name = Column(String(100), nullable=False)
-    email = Column(String(255), unique=True, nullable=False, index=True)
-    password_hash = Column(String(255), nullable=False)
-    company = Column(String(200))
-    role = Column(String(50))
-    country = Column(String(100))
-    stripe_customer_id = Column(String(255))
-    plan = Column(String(50), default="free")
-    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
-
-    projects = relationship("Project", back_populates="owner")
-
-
 class Project(Base):
     __tablename__ = "projects"
 
@@ -100,3 +82,8 @@ class ConsentRecord(Base):
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     __table_args__ = (Index("idx_user_consent", "user_id"),)
+
+
+# Canonical User 定义在 app.models.user（共享本模块的 Base）。
+# 放在文件末尾导入以避免循环依赖；同时保留 `from app.models.database import User` 的兼容入口。
+from app.models.user import User  # noqa: E402,F401
